@@ -35,11 +35,11 @@ async function loadFunction(
   opts: LoadOptions = {}
 ): Promise<PawCallable> {
   const isHash = /^[a-f0-9]{16,64}$/.test(slugOrId);
-  const programId = isHash
+  const program = isHash
     ? slugOrId
     : await resolveSlug(slugOrId);
 
-  const assets = await loadProgramAssets(programId, opts.onProgress);
+  const assets = await loadProgramAssets(program, opts.onProgress);
   const pawFn = new PawFunction(assets, opts);
   await pawFn.init(opts.onProgress);
 

@@ -150,8 +150,8 @@ describe('resolveSlug', () => {
       json: async () => ({ program_id: 'abc123', slug: 'test/my-program' }),
     });
 
-    const id = await resolveSlug('test/my-program');
-    expect(id).toBe('abc123');
+    const result = await resolveSlug('test/my-program');
+    expect(result.program_id).toBe('abc123');
     expect(mockFetch).toHaveBeenCalledWith(
       'https://programasweights.com/api/v1/programs/resolve/test%2Fmy-program'
     );
@@ -163,8 +163,8 @@ describe('resolveSlug', () => {
       json: async () => ({ program_id: 'xyz789', slug: 'programasweights/email-triage' }),
     });
 
-    const id = await resolveSlug('email-triage');
-    expect(id).toBe('xyz789');
+    const result = await resolveSlug('email-triage');
+    expect(result.program_id).toBe('xyz789');
     expect(mockFetch).toHaveBeenCalledWith(
       'https://programasweights.com/api/v1/programs/resolve/email-triage'
     );
@@ -293,8 +293,92 @@ describe('loadProgramAssets', () => {
     await expect(loadProgramAssets('abc123')).rejects.toThrow('does not support runtime');
   });
 
+  it('loads an archived GPT-2 program by ID when PAW is unavailable', async () => {
+    const id = 'd67162f3ab9562fe2826';
+    const folder = `https://huggingface.co/programasweights/paw-programs/resolve/main/${id}`;
+    mockFetch.mockImplementation(async (url, options) => {
+      if (!String(url).startsWith(folder + '/')) throw new Error('PAW unavailable');
+      if (options?.method === 'HEAD') return { ok: true, status: 200 };
+      if (url === folder + '/meta.json') return { ok: true, json: async () => GPT2_META };
+      return { ok: true, text: async () => '{INPUT_PLACEHOLDER}' };
+    });
+    const assets = await loadProgramAssets(id);
+    expect(assets.adapterUrl).toBe(folder + '/adapter.gguf');
+  });
+
+  it('uses the pinned numbered archive after a legacy metadata miss', async () => {
+    const id = 'd67162f3ab9562fe2826';
+    const revision = '473a91713c3f36ca435fa814a107e40c2a61a4e0';
+    const archive = `https://huggingface.co/programasweights/paw-programs-0002/resolve/${revision}`;
+    const folder = `${archive}/${id}`;
+    mockFetch
+      .mockResolvedValueOnce({ status: 404, ok: false })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ id, hf_url: `${folder}.paw` }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ...GPT2_META, program_id: id, runtime: GPT2_RUNTIME }) })
+      .mockResolvedValueOnce({ ok: true, status: 200 })
+      .mockResolvedValueOnce({ ok: true, status: 200 })
+      .mockResolvedValueOnce({ ok: true, text: async () => '{INPUT_PLACEHOLDER}' });
+    const assets = await loadProgramAssets(id);
+    expect(mockFetch.mock.calls[2][0]).toBe(`${folder}/meta.json`);
+    expect(mockFetch.mock.calls[5][0]).toBe(`${folder}/prompt_template.txt`);
+    expect(assets.adapterUrl).toBe(`${folder}/adapter.gguf`);
+    expect(assets.prefixCacheUrl).toBe(`${folder}/prefix_cache.bin`);
+    expect(assets.prefixTokensUrl).toBe(`${folder}/prefix_tokens.json`);
+  });
+
+  it('loads a fresh program by ID using the gateway record from the archive lookup', async () => {
+    const id = 'f9f2933135c89d3c33d7';
+    const api = 'https://example.com/custom/api';
+    const program = `${api}/programs/${id}`;
+    const directory = `${program}/asset/`;
+    const legacyMeta = `https://huggingface.co/programasweights/paw-programs/resolve/main/${id}/meta.json`;
+    setApiUrl(api);
+    mockFetch.mockImplementation(async (url, options) => {
+      if (url === legacyMeta && options?.method === 'HEAD') return new Response(null, { status: 404 });
+      const method = options?.method ?? 'GET';
+      if (url === program && method === 'GET') {
+        return Response.json({ id, hf_url: null, spec: 'Classify.', interpreter: 'gpt2', runtime: GPT2_RUNTIME });
+      }
+      if (url === directory + 'prompt_template.txt' && method === 'GET') return new Response('{INPUT_PLACEHOLDER}');
+      const files = ['adapter.gguf', 'prompt_template.txt', 'prefix_cache.bin', 'prefix_tokens.json'];
+      if (options?.method === 'HEAD' && files.some(file => url === directory + file)) return new Response();
+      throw new Error('Unexpected fetch: ' + url);
+    });
+
+    const assets = await loadProgramAssets(id);
+    expect(assets.meta.program_id).toBe(id);
+    expect(assets.meta.spec).toBe('Classify.');
+    expect(assets.adapterUrl).toBe(directory + 'adapter.gguf');
+    expect(assets.prefixCacheUrl).toBe(directory + 'prefix_cache.bin');
+    expect(assets.prefixTokensUrl).toBe(directory + 'prefix_tokens.json');
+    expect(mockFetch.mock.calls.filter(([url]) => url === program)).toHaveLength(1);
+    expect(mockFetch.mock.calls.filter(([url]) => url === legacyMeta)).toHaveLength(1);
+  });
+
+  it('rejects a gateway record for a different unarchived program', async () => {
+    mockFetch
+      .mockResolvedValueOnce({ ok: false, status: 404 })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ id: '0000000000000000', hf_url: null }) });
+    await expect(loadProgramAssets('f9f2933135c89d3c33d7')).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['wrong host', 'https://example.org/programasweights/paw-programs-0002/resolve/REV/ID.paw'],
+    ['mutable revision', 'https://huggingface.co/programasweights/paw-programs-0002/resolve/main/ID.paw'],
+    ['other program', 'https://huggingface.co/programasweights/paw-programs-0002/resolve/REV/1234567890abcdef.paw'],
+  ])('rejects a missing or mismatched numbered archive: %s', async (_name, raw) => {
+    const id = 'd67162f3ab9562fe2826';
+    const hf_url = raw.replace('REV', 'a'.repeat(40)).replace('ID', id);
+    mockFetch
+      .mockResolvedValueOnce({ ok: false, status: 404 })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ id, hf_url }) });
+    await expect(loadProgramAssets(id)).rejects.toThrow('No numbered archive');
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
   it('throws on meta fetch 404', async () => {
-    mockFetch.mockResolvedValueOnce({ ok: false, status: 404 });
+    mockFetch.mockResolvedValue({ ok: false, status: 404 });
 
     await expect(loadProgramAssets('abc123')).rejects.toThrow('Failed to load program metadata');
   });

@@ -79,16 +79,32 @@ export function getBaseModelUrl(runtime: RuntimeManifest): string {
   return buildHFUrl(info);
 }
 
-function getProgramAssetUrl(programId: string, filename: string): string {
-  return `${HF_BASE_URL}/${HF_PROGRAMS_REPO}/resolve/main/${programId}/${filename}`;
+async function fetchProgramMetadata(programId: string, url: string) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to load program metadata for "${programId}": ${response.status}`);
+  }
+  return response.json();
 }
 
-function getMetaUrl(programId: string): string {
-  return getProgramAssetUrl(programId, 'meta.json');
-}
+async function resolveProgramDirectory(programId: string) {
+  const legacy = `${HF_BASE_URL}/${HF_PROGRAMS_REPO}/resolve/main/${programId}`;
+  if (await waitForAssetReady(`${legacy}/meta.json`, 'program metadata', true)) {
+    return { directory: legacy };
+  }
 
-function getPromptUrl(programId: string, promptFilename = 'prompt_template.txt'): string {
-  return getProgramAssetUrl(programId, promptFilename);
+  const programUrl = `${configuredApiUrl}/programs/${encodeURIComponent(programId)}`;
+  const detail = await fetchProgramMetadata(programId, programUrl);
+  if (detail.id === programId && detail.hf_url === null) {
+    return { directory: `${programUrl}/asset`, gatewayDetail: detail };
+  }
+  const archive = typeof detail.hf_url === 'string' && detail.hf_url.match(
+    /^https:\/\/huggingface\.co\/(programasweights\/paw-programs-[0-9]{4})\/resolve\/([0-9a-fA-F]{40})\/([0-9a-f]{16,64})\.paw$/
+  );
+  if (detail.id !== programId || !archive || archive[3] !== programId) {
+    throw new Error(`No numbered archive is available for program "${programId}".`);
+  }
+  return { directory: `${HF_BASE_URL}/${archive[1]}/resolve/${archive[2]}/${programId}` };
 }
 
 export async function getRuntimeManifest(runtimeId: string): Promise<RuntimeManifest> {
@@ -122,16 +138,37 @@ export async function resolveRuntimeManifest(meta: ProgramMeta): Promise<Runtime
   );
 }
 
-export async function resolveSlug(slug: string): Promise<string> {
+interface ResolvedProgram {
+  program_id: string;
+  assets?: { source: 'gateway' | 'huggingface'; base_url: string };
+}
+
+function namedProgramDirectory(programId: string, location: NonNullable<ResolvedProgram['assets']>): string {
+  if (location.source === 'gateway' && location.base_url === `programs/${programId}/asset/`) {
+    return `${configuredApiUrl}/programs/${encodeURIComponent(programId)}/asset`;
+  }
+  if (location.source === 'huggingface' && typeof location.base_url === 'string') {
+    const archive = location.base_url.match(
+      /^https:\/\/huggingface\.co\/(?:(?:programasweights|yuntian-deng)\/paw-programs\/resolve\/(?:main|[0-9a-fA-F]{40})|programasweights\/paw-programs-[0-9]{4}\/resolve\/[0-9a-fA-F]{40})\/([a-zA-Z0-9][a-zA-Z0-9_-]*)\/$/
+    );
+    if (archive && archive[1] === programId) return location.base_url.slice(0, -1);
+  }
+  throw new Error(`Invalid asset location for program "${programId}".`);
+}
+
+export async function resolveSlug(slug: string): Promise<ResolvedProgram> {
   const resp = await fetch(`${configuredApiUrl}/programs/resolve/${encodeURIComponent(slug)}`);
   if (!resp.ok) {
     throw new Error(`Failed to resolve program slug "${slug}": ${resp.status}`);
   }
-  const data = await resp.json();
-  return data.program_id;
+  const data: ResolvedProgram = await resp.json();
+  if (typeof data.program_id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(data.program_id)) {
+    throw new Error(`Invalid program ID returned for slug "${slug}".`);
+  }
+  return data;
 }
 
-async function waitForAssetReady(url: string, label: string, optional = false): Promise<void> {
+async function waitForAssetReady(url: string, label: string, optional = false): Promise<boolean> {
   const deadline = Date.now() + ASSET_READY_TIMEOUT_MS;
   let lastStatus = 0;
   while (Date.now() < deadline) {
@@ -142,10 +179,10 @@ async function waitForAssetReady(url: string, label: string, optional = false): 
       continue;
     }
     if (resp.ok) {
-      return;
+      return true;
     }
     if (optional && resp.status === 404) {
-      return;
+      return false;
     }
     throw new Error(`Failed to load ${label}: ${resp.status}`);
   }
@@ -153,15 +190,42 @@ async function waitForAssetReady(url: string, label: string, optional = false): 
 }
 
 export async function loadProgramAssets(
-  programId: string,
+  program: string | ResolvedProgram,
   _onProgress?: ProgressCallback
 ): Promise<ProgramAssets> {
-  await waitForAssetReady(getMetaUrl(programId), 'program metadata');
-  const metaResp = await fetch(getMetaUrl(programId));
-  if (!metaResp.ok) {
-    throw new Error(`Failed to load program metadata for "${programId}": ${metaResp.status}`);
+  const { program_id: programId, assets: location } = typeof program === 'string'
+    ? { program_id: program, assets: undefined }
+    : program;
+  const { directory, gatewayDetail } = location === undefined
+    ? await resolveProgramDirectory(programId)
+    : { directory: namedProgramDirectory(programId, location), gatewayDetail: undefined };
+  const assetUrl = (filename: string) => `${directory}/${filename}`;
+  const onGateway = gatewayDetail !== undefined || location?.source === 'gateway';
+  const metaUrl = onGateway
+    ? `${configuredApiUrl}/programs/${encodeURIComponent(programId)}`
+    : assetUrl('meta.json');
+  const data = gatewayDetail ?? await fetchProgramMetadata(programId, metaUrl);
+  if (onGateway && data.id !== programId) {
+    throw new Error(`Program metadata does not match "${programId}".`);
   }
-  const meta: ProgramMeta = await metaResp.json();
+  const meta: ProgramMeta = onGateway ? {
+    version: data.runtime_manifest_version ?? 4,
+    program_id: data.id,
+    spec: data.spec,
+    examples: data.runtime?.examples ?? data.examples,
+    interpreter: data.interpreter,
+    compiler_snapshot: data.compiler_snapshot,
+    compiler_fingerprint: data.compiler_fingerprint ?? '',
+    compiler_kind: data.compiler_kind,
+    pseudo_program_strategy: data.pseudo_program_strategy,
+    runtime_id: data.runtime_id,
+    runtime_manifest_version: data.runtime_manifest_version,
+    runtime: data.runtime,
+    lora_rank: data.runtime?.adapter?.lora_rank ?? 0,
+    lora_alpha: data.runtime?.adapter?.lora_alpha ?? 0,
+    prefix_steps: data.prefix_steps ?? 0,
+    created_at: data.created_at,
+  } : data;
   const runtime = await resolveRuntimeManifest(meta);
 
   if (!runtime.js_sdk.supported) {
@@ -177,23 +241,25 @@ export async function loadProgramAssets(
     runtime_manifest_version: meta.runtime_manifest_version ?? runtime.manifest_version,
   };
 
-  const adapterUrl = getProgramAssetUrl(
-    programId,
-    runtime.program_assets.adapter_filename || 'adapter.gguf'
-  );
-  const promptUrl = getPromptUrl(
-    programId,
+  const adapterUrl = assetUrl(runtime.program_assets.adapter_filename || 'adapter.gguf');
+  const promptUrl = assetUrl(
     typeof runtime.prompt_template?.filename === 'string'
       ? runtime.prompt_template.filename
       : 'prompt_template.txt'
   );
   const prefixCacheUrl = runtime.program_assets.prefix_cache_filename
-    ? getProgramAssetUrl(programId, runtime.program_assets.prefix_cache_filename)
+    ? assetUrl(runtime.program_assets.prefix_cache_filename)
     : null;
   const prefixTokensUrl = runtime.program_assets.prefix_tokens_filename
-    ? getProgramAssetUrl(programId, runtime.program_assets.prefix_tokens_filename)
+    ? assetUrl(runtime.program_assets.prefix_tokens_filename)
     : null;
 
+  if (onGateway && runtime.program_assets.prefix_cache_required && prefixCacheUrl && prefixTokensUrl) {
+    await Promise.all([
+      waitForAssetReady(prefixCacheUrl, 'prefix cache'),
+      waitForAssetReady(prefixTokensUrl, 'prefix tokens'),
+    ]);
+  }
   await waitForAssetReady(adapterUrl, 'adapter');
   await waitForAssetReady(promptUrl, 'prompt template');
   const promptResp = await fetch(promptUrl);
