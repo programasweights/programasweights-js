@@ -6,20 +6,18 @@ PAW compiles natural language specifications into tiny neural programs. This SDK
 
 ## Quick Start
 
-```html
-<script type="module">
-  import paw from 'https://cdn.jsdelivr.net/npm/@programasweights/web';
-
-  const fn = await paw.function('email-triage-browser');
-  const result = await fn('Urgent: server is down!');
-  console.log(result); // "immediate"
-</script>
-```
-
-## Installation
-
 ```bash
 npm install @programasweights/web
+```
+
+In your browser app, import the SDK through your bundler.
+
+```js
+import paw from '@programasweights/web';
+
+const triage = await paw.function('email-triage-browser');
+const email = 'FYI: Here is the monthly department newsletter. No action is needed.';
+console.log(await triage(email)); // "WAIT"
 ```
 
 ## Usage
@@ -27,11 +25,11 @@ npm install @programasweights/web
 ```typescript
 import paw from '@programasweights/web';
 
-// Load by slug (resolves via the PAW API)
+// Load by name
 const triage = await paw.function('email-triage-browser');
 
-// Load by program ID (direct, no API call needed)
-const fn = await paw.function('abc123def456');
+// Or load the same program by ID
+// const triage = await paw.function('f9f2933135c89d3c33d7');
 
 // Run inference
 const result = await triage('Check this urgent message');
@@ -53,15 +51,16 @@ await fn2.free();
 ## How It Works
 
 1. **First call**: downloads the GPT-2 Q8_0 base model (~134 MB) and caches it in IndexedDB
-2. **Per program**: downloads the program assets (~12 MB total: ~5 MB LoRA adapter + ~7 MB prefix cache) from Hugging Face CDN
+2. **Per program**: downloads the program assets (~12 MB total: ~5 MB LoRA adapter + ~7 MB prefix cache)
 3. **Inference**: runs entirely in the browser via WebAssembly (llama.cpp compiled to WASM)
 4. **Subsequent visits**: base model loads from cache instantly
 
 Multiple programs share one cached base model. Loading a second program is just a ~12 MB download.
 
-If you load a program by content-addressable ID, the browser runtime only depends on Hugging Face-hosted assets. Slugs still need the PAW API for the initial ID lookup.
+- **By name**, the SDK asks PAW for the program ID and where to download its files, either from PAW or from Hugging Face.
+- **By ID**, the SDK first checks `programasweights/paw-programs` on Hugging Face. If the program is absent there, PAW serves its files or points the SDK to the exact revision in another Hugging Face repository.
 
-New browser-compatible programs are uploaded to Hugging Face asynchronously after compile. They are usually ready within a minute or two, but under load can take a few minutes. The browser SDK polls asset readiness automatically and may need a short wait right after a fresh compile.
+You can load a newly compiled browser-compatible program directly from PAW before it reaches Hugging Face. If PAW is still preparing the browser files, the SDK retries automatically.
 
 ## API Reference
 
@@ -99,7 +98,7 @@ Set global configuration.
 
 ```typescript
 paw.configure({
-  apiUrl: 'https://your-server.com/api/v1',  // custom API for slug resolution
+  apiUrl: 'https://your-server.com/api/v1',  // PAW API base URL
 });
 ```
 
